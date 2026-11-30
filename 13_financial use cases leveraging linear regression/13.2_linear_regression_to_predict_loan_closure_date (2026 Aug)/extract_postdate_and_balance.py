@@ -1,7 +1,7 @@
 import os
 import re
 import csv
-from decimal import Decimal
+from datetime import datetime
 import pdfplumber
 
 DATA_DIR = "./data"
@@ -9,10 +9,27 @@ DEBUG = True
 
 DATE_RE = re.compile(r"^\d{2}/\d{2}/\d{4}$")
 MONEY_RE = re.compile(r"^[\d,]+(?:\.\d{2})?(?:\s*(?:DR|CR))?\s*$")
+DATE_PREFIX_RE = re.compile(r"\d{8}")
+STATEMENT_HINT = "accountstatement"
+
+
+def is_account_statement(path):
+    """True when the filename looks like an SBI account statement."""
+    name = os.path.basename(path).lower()
+    name = re.sub(r"[\s_\-]", "", name)
+    return STATEMENT_HINT in name
+
+
+def statement_date(path):
+    """YYYYMMDD from the filename prefix, else the file's modification date."""
+    m = DATE_PREFIX_RE.search(os.path.basename(path))
+    if m:
+        return m.group(0)
+    return datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y%m%d")
 
 
 def find_latest_pdf(data_dir=DATA_DIR):
-    """Return the path of the latest PDF and its YYYYMMDD date prefix from the filename."""
+    """Return (path, YYYYMMDD) of the newest account statement PDF in data_dir."""
     pdf_files = [
         os.path.join(data_dir, f)
         for f in os.listdir(data_dir)
@@ -21,18 +38,14 @@ def find_latest_pdf(data_dir=DATA_DIR):
     if not pdf_files:
         raise FileNotFoundError(f"No PDF files found in {data_dir}")
 
-    # Sort by the 8-digit date (YYYYMMDD) in the filename, mtime as tiebreak
-    def sort_key(path):
-        m = re.search(r"\d{8}", os.path.basename(path))
-        return (m.group(0) if m else "", os.path.getmtime(path))
+    statements = [p for p in pdf_files if is_account_statement(p)]
+    if not statements:
+        print(f"[WARN] No filename in {data_dir} looks like an account statement; considering all PDFs.")
+        statements = pdf_files
 
-    pdf_files.sort(key=sort_key)
-    latest_pdf = pdf_files[-1]
-
-    m = re.search(r"\d{8}", os.path.basename(latest_pdf))
-    date_prefix = m.group(0) if m else ""
-
-    return latest_pdf, date_prefix
+    # Newest statement date wins; mtime only breaks ties
+    latest_pdf = max(statements, key=lambda p: (statement_date(p), os.path.getmtime(p)))
+    return latest_pdf, statement_date(latest_pdf)
 
 
 def normalize_amount(s: str) -> str:
@@ -75,7 +88,7 @@ def try_extract_rows_from_table(table, debug=False):
 
         if debug and debug_printed < 5:
             print(f"  [DEBUG] Row (len={len(row)}): {row}")
-            print(f"  [DEBUG]   → post_date='{post_date}', balance='{balance}'")
+            print(f"  [DEBUG]   -> post_date='{post_date}', balance='{balance}'")
             debug_printed += 1
 
         # Balance can sometimes be blank on non-transaction rows like rate change
@@ -91,7 +104,9 @@ def main():
     pdf_path, date_prefix = find_latest_pdf()
     csv_path = os.path.join(DATA_DIR, f"{date_prefix}_post_date_balance.csv")
 
-    print(f"Reading PDF: {pdf_path}")
+    print(f"Latest statement PDF: {pdf_path}")
+    print(f"Statement date       : {date_prefix}")
+    print(f"Target CSV           : {csv_path}")
 
     all_rows = []
 
@@ -134,6 +149,10 @@ def main():
         if key not in seen:
             seen.add(key)
             unique_rows.append(r)
+
+    # Never clobber a good CSV with an empty extraction
+    if not unique_rows:
+        raise SystemExit(f"No rows extracted from {pdf_path}; {csv_path} left untouched")
 
     # Write CSV
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
